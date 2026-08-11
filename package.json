@@ -1,7 +1,7 @@
 {
   "name": "@agentx-ai/mailchimp-mcp-server",
-  "version": "1.1.1",
-  "description": "AgentX MCP server for Mailchimp Automations API",
+  "version": "1.2.0",
+  "description": "AgentX MCP server for the Mailchimp Marketing API (read-only)",
   "author": "AgentX AI",
   "license": "MIT",
   "keywords": [
@@ -23,15 +23,19 @@
     "build"
   ],
   "scripts": {
-    "build": "tsc && chmod +x build/index.js",
+    "build": "tsc",
+    "dev": "tsc && npx @modelcontextprotocol/inspector node build/index.js",
+    "start": "node build/index.js",
+    "start:http": "node build/index.js --http",
+    "dev:http": "tsc && node build/index.js --http",
     "prepare": "npm run build",
     "watch": "tsc --watch",
-    "inspector": "npx @modelcontextprotocol/inspector build/index.js"
+    "inspector": "npx @modelcontextprotocol/inspector node build/index.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "0.6.0",
-    "node-fetch": "^3.3.2",
-    "dotenv": "^16.4.7"
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "dotenv": "^16.4.7",
+    "node-fetch": "^3.3.2"
   },
   "devDependencies": {
     "@types/node": "^20.11.24",
@@ -48,4 +52,4 @@
   "publishConfig": {
     "access": "public"
   }
-} 
+}

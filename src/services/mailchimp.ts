@@ -1,203 +1,373 @@
 import fetch from "node-fetch";
 import {
+  MailchimpAccount,
   MailchimpAutomation,
   MailchimpAutomationEmail,
-  MailchimpAutomationSubscriber,
   MailchimpAutomationQueue,
-  MailchimpList,
   MailchimpCampaign,
-  MailchimpMember,
-  MailchimpSegment,
-  MailchimpTemplate,
   MailchimpCampaignReport,
-  MailchimpAccount,
-  MailchimpFolder,
-  MailchimpFile,
-  MailchimpLandingPage,
-  MailchimpStore,
-  MailchimpProduct,
-  MailchimpOrder,
   MailchimpConversation,
+  MailchimpFile,
+  MailchimpFolder,
+  MailchimpLandingPage,
+  MailchimpList,
+  MailchimpMember,
   MailchimpMergeField,
+  MailchimpOrder,
+  MailchimpProduct,
+  MailchimpSegment,
+  MailchimpStore,
+  MailchimpTemplate,
 } from "../types/index.js";
 
+export interface ListOptions {
+  count?: number;
+  offset?: number;
+}
+
+type Query = Record<string, string | number | undefined>;
+
+/** Mailchimp caps page size at 1000 items per request. */
+const MAX_COUNT = 1000;
+
+/** Encode caller-supplied values before they become URL path segments. */
+const seg = (value: string | number): string => encodeURIComponent(String(value));
+
 export class MailchimpService {
-  private apiKey: string;
-  private dataCenter: string;
-  private baseUrl: string;
+  private readonly apiKey: string;
+  private readonly dataCenter: string;
+  private readonly baseUrl: string;
 
   constructor(apiKey: string) {
-    this.apiKey = apiKey;
-    // Extract data center from API key (format: xxxxxxxx-us1)
-    const keyParts = apiKey.split("-");
-    this.dataCenter = keyParts[keyParts.length - 1];
+    const key = (apiKey ?? "").trim();
+    const dash = key.lastIndexOf("-");
+    const dc = dash === -1 ? "" : key.slice(dash + 1);
+
+    // Every Mailchimp key ends in its data center (e.g. "-us14"), which is also
+    // the API hostname. Without it we would silently build an unreachable URL.
+    if (!/^[a-z]+\d+$/i.test(dc)) {
+      throw new Error(
+        "Invalid MAILCHIMP_API_KEY: expected a key ending in a data-center suffix such as '-us14'."
+      );
+    }
+
+    this.apiKey = key;
+    this.dataCenter = dc.toLowerCase();
     this.baseUrl = `https://${this.dataCenter}.api.mailchimp.com/3.0`;
   }
 
-  private async makeRequest<T = any>(
-    endpoint: string,
-    options: any = {}
-  ): Promise<T> {
-    const url = `${this.baseUrl}${endpoint}`;
+  private buildUrl(endpoint: string, query?: Query): string {
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(query ?? {})) {
+      if (value !== undefined && value !== null && value !== "") {
+        params.append(name, String(value));
+      }
+    }
+    const qs = params.toString();
+    return `${this.baseUrl}${endpoint}${qs ? `?${qs}` : ""}`;
+  }
+
+  private async request<T = any>(endpoint: string, query?: Query): Promise<T> {
     const auth = Buffer.from(`anystring:${this.apiKey}`).toString("base64");
 
-    const fetchOptions: any = {
-      ...options,
+    const response = await fetch(this.buildUrl(endpoint, query), {
       headers: {
         Authorization: `Basic ${auth}`,
         "Content-Type": "application/json",
-        ...(options.headers || {}),
       },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      const error = new Error(
+        `Mailchimp API Error: ${response.status} ${response.statusText} - ${errorText}`
+      ) as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
+
+    return (await response.json()) as T;
+  }
+
+  /**
+   * Paged read. Only a subset of Mailchimp collections accept sort_field, so a
+   * sort that the endpoint rejects falls back to an unsorted page rather than
+   * failing the whole call.
+   */
+  private async list<T = any>(
+    endpoint: string,
+    opts: ListOptions = {},
+    sortField?: string,
+    sortDir: "ASC" | "DESC" = "DESC"
+  ): Promise<T> {
+    const paging: Query = {
+      count: Math.min(Math.max(opts.count ?? MAX_COUNT, 1), MAX_COUNT),
+      offset: Math.max(opts.offset ?? 0, 0),
     };
 
-    const response = await fetch(url, fetchOptions);
+    if (!sortField) return this.request<T>(endpoint, paging);
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(
-        `Mailchimp API Error: ${response.status} ${response.statusText} - ${errorText}`
-      );
+    try {
+      return await this.request<T>(endpoint, {
+        ...paging,
+        sort_field: sortField,
+        sort_dir: sortDir,
+      });
+    } catch (error: any) {
+      if (error?.status === 400) return this.request<T>(endpoint, paging);
+      throw error;
     }
-
-    return response.json() as Promise<T>;
   }
 
-  private async makePaginatedRequest<T = any>(
-    endpoint: string,
-    sortField: string = "create_time",
-    sortDirection: "ASC" | "DESC" = "DESC"
-  ): Promise<T> {
-    // Mailchimp API allows up to 1000 items per page
-    const params = new URLSearchParams({
-      count: "1000",
-      sort_field: sortField,
-      sort_dir: sortDirection,
-    });
+  // ---------------------------------------------------------------- Account
 
-    const url = `${this.baseUrl}${endpoint}?${params.toString()}`;
-    const auth = Buffer.from(`anystring:${this.apiKey}`).toString("base64");
-
-    const response = await fetch(url, {
-      headers: {
-        Authorization: `Basic ${auth}`,
-        "Content-Type": "application/json",
-      },
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(
-        `Mailchimp API Error: ${response.status} ${response.statusText} - ${errorText}`
-      );
-    }
-
-    return response.json() as Promise<T>;
+  async ping(): Promise<any> {
+    return this.request("/ping");
   }
 
-  // Automation Management
-  async listAutomations(): Promise<{ automations: MailchimpAutomation[] }> {
-    return await this.makePaginatedRequest(
-      "/automations",
-      "create_time",
-      "DESC"
-    );
+  async getAccount(): Promise<MailchimpAccount> {
+    return this.request("/");
+  }
+
+  async listAuthorizedApps(opts?: ListOptions): Promise<any> {
+    return this.list("/authorized-apps", opts);
+  }
+
+  async getAuthorizedApp(appId: string): Promise<any> {
+    return this.request(`/authorized-apps/${seg(appId)}`);
+  }
+
+  async listVerifiedDomains(opts?: ListOptions): Promise<any> {
+    return this.list("/verified-domains", opts);
+  }
+
+  async getVerifiedDomain(domainName: string): Promise<any> {
+    return this.request(`/verified-domains/${seg(domainName)}`);
+  }
+
+  async listBatches(opts?: ListOptions): Promise<any> {
+    return this.list("/batches", opts);
+  }
+
+  async getBatch(batchId: string): Promise<any> {
+    return this.request(`/batches/${seg(batchId)}`);
+  }
+
+  async listConnectedSites(opts?: ListOptions): Promise<any> {
+    return this.list("/connected-sites", opts);
+  }
+
+  async getConnectedSite(siteId: string): Promise<any> {
+    return this.request(`/connected-sites/${seg(siteId)}`);
+  }
+
+  async getChimpChatter(opts?: ListOptions): Promise<any> {
+    return this.list("/activity-feed/chimp-chatter", opts);
+  }
+
+  // ----------------------------------------------------------------- Search
+
+  async searchMembers(query: string, listId?: string): Promise<any> {
+    return this.request("/search-members", { query, list_id: listId });
+  }
+
+  async searchCampaigns(query: string): Promise<any> {
+    return this.request("/search-campaigns", { query });
+  }
+
+  // ------------------------------------------------------------ Automations
+
+  async listAutomations(opts?: ListOptions): Promise<{
+    automations: MailchimpAutomation[];
+    total_items?: number;
+  }> {
+    return this.list("/automations", opts, "create_time", "DESC");
   }
 
   async getAutomation(workflowId: string): Promise<MailchimpAutomation> {
-    return await this.makeRequest(`/automations/${workflowId}`);
+    return this.request(`/automations/${seg(workflowId)}`);
   }
 
-  // Automation Email Management
-  async listAutomationEmails(
-    workflowId: string
-  ): Promise<{ emails: MailchimpAutomationEmail[] }> {
-    return await this.makePaginatedRequest(
-      `/automations/${workflowId}/emails`,
-      "send_time",
-      "DESC"
-    );
+  async listAutomationEmails(workflowId: string): Promise<{
+    emails: MailchimpAutomationEmail[];
+    total_items?: number;
+  }> {
+    return this.request(`/automations/${seg(workflowId)}/emails`);
   }
 
   async getAutomationEmail(
     workflowId: string,
     emailId: string
   ): Promise<MailchimpAutomationEmail> {
-    return await this.makeRequest(
-      `/automations/${workflowId}/emails/${emailId}`
+    return this.request(
+      `/automations/${seg(workflowId)}/emails/${seg(emailId)}`
     );
   }
 
-  // Automation Subscriber Management
-  async listAutomationSubscribers(
-    workflowId: string,
-    emailId: string
-  ): Promise<{ subscribers: MailchimpAutomationSubscriber[] }> {
-    return await this.makePaginatedRequest(
-      `/automations/${workflowId}/emails/${emailId}/queue`,
-      "timestamp_signup",
-      "DESC"
-    );
-  }
-
-  // Automation Queue Management
+  /**
+   * The queue endpoint keys its rows under `queue`, not `subscribers`.
+   */
   async getAutomationQueue(
     workflowId: string,
-    emailId: string
-  ): Promise<{ queue: MailchimpAutomationQueue[] }> {
-    return await this.makePaginatedRequest(
-      `/automations/${workflowId}/emails/${emailId}/queue`,
-      "timestamp_signup",
-      "DESC"
+    emailId: string,
+    opts?: ListOptions
+  ): Promise<{ queue: MailchimpAutomationQueue[]; total_items?: number }> {
+    return this.list(
+      `/automations/${seg(workflowId)}/emails/${seg(emailId)}/queue`,
+      opts
     );
   }
 
-  // List Management (for automation recipients)
-  async listLists(): Promise<{ lists: MailchimpList[] }> {
-    return await this.makePaginatedRequest("/lists", "date_created", "DESC");
-  }
-
-  async getList(listId: string): Promise<MailchimpList> {
-    return await this.makeRequest(`/lists/${listId}`);
-  }
-
-  // Automation Reports
-  async getAutomationReport(workflowId: string): Promise<any> {
-    return await this.makeRequest(`/automations/${workflowId}/emails`);
-  }
-
-  async getAutomationEmailReport(
-    workflowId: string,
-    emailId: string
-  ): Promise<any> {
-    return await this.makeRequest(
-      `/automations/${workflowId}/emails/${emailId}`
-    );
-  }
-
-  // Automation Subscriber Activity
-  async getSubscriberActivity(
+  async getAutomationQueueSubscriber(
     workflowId: string,
     emailId: string,
     subscriberHash: string
-  ): Promise<any> {
-    return await this.makeRequest(
-      `/automations/${workflowId}/emails/${emailId}/queue/${subscriberHash}/activity`
+  ): Promise<MailchimpAutomationQueue> {
+    return this.request(
+      `/automations/${seg(workflowId)}/emails/${seg(emailId)}/queue/${seg(
+        subscriberHash
+      )}`
     );
   }
 
-  // Campaign Management
-  async listCampaigns(): Promise<{ campaigns: MailchimpCampaign[] }> {
-    return await this.makePaginatedRequest("/campaigns", "create_time", "DESC");
+  async listAutomationRemovedSubscribers(
+    workflowId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/automations/${seg(workflowId)}/removed-subscribers`,
+      opts
+    );
   }
 
-  async getCampaign(campaignId: string): Promise<MailchimpCampaign> {
-    return await this.makeRequest(`/campaigns/${campaignId}`);
+  // ------------------------------------------------------- Lists / audiences
+
+  async listLists(opts?: ListOptions): Promise<{
+    lists: MailchimpList[];
+    total_items?: number;
+  }> {
+    return this.list("/lists", opts, "date_created", "DESC");
   }
 
-  // Member Management
-  async listMembers(listId: string): Promise<{ members: MailchimpMember[] }> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/members`,
+  async getList(listId: string): Promise<MailchimpList> {
+    return this.request(`/lists/${seg(listId)}`);
+  }
+
+  async getGrowthHistory(listId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/lists/${seg(listId)}/growth-history`, opts);
+  }
+
+  async getActivityFeed(listId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/lists/${seg(listId)}/activity`, opts);
+  }
+
+  async getClientStats(listId: string): Promise<any> {
+    return this.request(`/lists/${seg(listId)}/clients`);
+  }
+
+  async getLocationStats(listId: string): Promise<any> {
+    return this.request(`/lists/${seg(listId)}/locations`);
+  }
+
+  async listListAbuseReports(listId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/lists/${seg(listId)}/abuse-reports`, opts);
+  }
+
+  async listSignupForms(listId: string): Promise<any> {
+    return this.request(`/lists/${seg(listId)}/signup-forms`);
+  }
+
+  async listWebhooks(listId: string): Promise<any> {
+    return this.request(`/lists/${seg(listId)}/webhooks`);
+  }
+
+  async getWebhook(listId: string, webhookId: string): Promise<any> {
+    return this.request(`/lists/${seg(listId)}/webhooks/${seg(webhookId)}`);
+  }
+
+  async listMergeFields(
+    listId: string,
+    opts?: ListOptions
+  ): Promise<{ merge_fields: MailchimpMergeField[]; total_items?: number }> {
+    return this.list(`/lists/${seg(listId)}/merge-fields`, opts);
+  }
+
+  async getMergeField(
+    listId: string,
+    mergeFieldId: number
+  ): Promise<MailchimpMergeField> {
+    return this.request(
+      `/lists/${seg(listId)}/merge-fields/${seg(mergeFieldId)}`
+    );
+  }
+
+  async listInterestCategories(
+    listId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/lists/${seg(listId)}/interest-categories`, opts);
+  }
+
+  async getInterestCategory(listId: string, categoryId: string): Promise<any> {
+    return this.request(
+      `/lists/${seg(listId)}/interest-categories/${seg(categoryId)}`
+    );
+  }
+
+  async listInterests(
+    listId: string,
+    categoryId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/lists/${seg(listId)}/interest-categories/${seg(categoryId)}/interests`,
+      opts
+    );
+  }
+
+  async getInterest(
+    listId: string,
+    categoryId: string,
+    interestId: string
+  ): Promise<any> {
+    return this.request(
+      `/lists/${seg(listId)}/interest-categories/${seg(
+        categoryId
+      )}/interests/${seg(interestId)}`
+    );
+  }
+
+  async listSegments(
+    listId: string,
+    opts?: ListOptions
+  ): Promise<{ segments: MailchimpSegment[]; total_items?: number }> {
+    return this.list(`/lists/${seg(listId)}/segments`, opts);
+  }
+
+  async getSegment(listId: string, segmentId: number): Promise<MailchimpSegment> {
+    return this.request(`/lists/${seg(listId)}/segments/${seg(segmentId)}`);
+  }
+
+  async listSegmentMembers(
+    listId: string,
+    segmentId: number,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/lists/${seg(listId)}/segments/${seg(segmentId)}/members`,
+      opts
+    );
+  }
+
+  // --------------------------------------------------------------- Members
+
+  async listMembers(
+    listId: string,
+    opts?: ListOptions
+  ): Promise<{ members: MailchimpMember[]; total_items?: number }> {
+    return this.list(
+      `/lists/${seg(listId)}/members`,
+      opts,
       "timestamp_signup",
       "DESC"
     );
@@ -207,262 +377,61 @@ export class MailchimpService {
     listId: string,
     subscriberHash: string
   ): Promise<MailchimpMember> {
-    return await this.makeRequest(`/lists/${listId}/members/${subscriberHash}`);
-  }
-
-  // Segment Management
-  async listSegments(
-    listId: string
-  ): Promise<{ segments: MailchimpSegment[] }> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/segments`,
-      "created_at",
-      "DESC"
+    return this.request(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}`
     );
   }
 
-  async getSegment(
+  async getMemberTags(
     listId: string,
-    segmentId: number
-  ): Promise<MailchimpSegment> {
-    return await this.makeRequest(`/lists/${listId}/segments/${segmentId}`);
-  }
-
-  // Template Management
-  async listTemplates(): Promise<{ templates: MailchimpTemplate[] }> {
-    return await this.makePaginatedRequest(
-      "/templates",
-      "date_created",
-      "DESC"
-    );
-  }
-
-  async getTemplate(templateId: number): Promise<MailchimpTemplate> {
-    return await this.makeRequest(`/templates/${templateId}`);
-  }
-
-  // Campaign Reports
-  async listCampaignReports(): Promise<{ reports: MailchimpCampaignReport[] }> {
-    return await this.makePaginatedRequest("/reports", "send_time", "DESC");
-  }
-
-  async getCampaignReport(
-    campaignId: string
-  ): Promise<MailchimpCampaignReport> {
-    return await this.makeRequest(`/reports/${campaignId}`);
-  }
-
-  // Account Information
-  async getAccount(): Promise<MailchimpAccount> {
-    return await this.makeRequest("/");
-  }
-
-  // Folder Management
-  async listFolders(): Promise<{ folders: MailchimpFolder[] }> {
-    return await this.makePaginatedRequest("/campaign-folders", "name", "ASC");
-  }
-
-  async getFolder(folderId: string): Promise<MailchimpFolder> {
-    return await this.makeRequest(`/campaign-folders/${folderId}`);
-  }
-
-  // File Manager
-  async listFiles(): Promise<{ files: MailchimpFile[] }> {
-    return await this.makePaginatedRequest(
-      "/file-manager/files",
-      "created_at",
-      "DESC"
-    );
-  }
-
-  async getFile(fileId: string): Promise<MailchimpFile> {
-    return await this.makeRequest(`/file-manager/files/${fileId}`);
-  }
-
-  // Landing Pages
-  async listLandingPages(): Promise<{ landing_pages: MailchimpLandingPage[] }> {
-    return await this.makePaginatedRequest(
-      "/landing-pages",
-      "created_at",
-      "DESC"
-    );
-  }
-
-  async getLandingPage(pageId: string): Promise<MailchimpLandingPage> {
-    return await this.makeRequest(`/landing-pages/${pageId}`);
-  }
-
-  // E-commerce Stores
-  async listStores(): Promise<{ stores: MailchimpStore[] }> {
-    return await this.makePaginatedRequest(
-      "/ecommerce/stores",
-      "created_at",
-      "DESC"
-    );
-  }
-
-  async getStore(storeId: string): Promise<MailchimpStore> {
-    return await this.makeRequest(`/ecommerce/stores/${storeId}`);
-  }
-
-  // E-commerce Products
-  async listProducts(
-    storeId: string
-  ): Promise<{ products: MailchimpProduct[] }> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/products`,
-      "created_at",
-      "DESC"
-    );
-  }
-
-  async getProduct(
-    storeId: string,
-    productId: string
-  ): Promise<MailchimpProduct> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/products/${productId}`
-    );
-  }
-
-  // E-commerce Orders
-  async listOrders(storeId: string): Promise<{ orders: MailchimpOrder[] }> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/orders`,
-      "processed_at_foreign",
-      "DESC"
-    );
-  }
-
-  async getOrder(storeId: string, orderId: string): Promise<MailchimpOrder> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/orders/${orderId}`
-    );
-  }
-
-  // Conversations
-  async listConversations(): Promise<{
-    conversations: MailchimpConversation[];
-  }> {
-    return await this.makePaginatedRequest(
-      "/conversations",
-      "timestamp",
-      "DESC"
-    );
-  }
-
-  async getConversation(
-    conversationId: string
-  ): Promise<MailchimpConversation> {
-    return await this.makeRequest(`/conversations/${conversationId}`);
-  }
-
-  // Merge Fields
-  async listMergeFields(
-    listId: string
-  ): Promise<{ merge_fields: MailchimpMergeField[] }> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/merge-fields`,
-      "display_order",
-      "ASC"
-    );
-  }
-
-  async getMergeField(
-    listId: string,
-    mergeFieldId: number
-  ): Promise<MailchimpMergeField> {
-    return await this.makeRequest(
-      `/lists/${listId}/merge-fields/${mergeFieldId}`
-    );
-  }
-
-  // Interest Categories
-  async listInterestCategories(listId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/interest-categories`,
-      "display_order",
-      "ASC"
-    );
-  }
-
-  async getInterestCategory(listId: string, categoryId: string): Promise<any> {
-    return await this.makeRequest(
-      `/lists/${listId}/interest-categories/${categoryId}`
-    );
-  }
-
-  // Interests
-  async listInterests(listId: string, categoryId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/interest-categories/${categoryId}/interests`,
-      "display_order",
-      "ASC"
-    );
-  }
-
-  async getInterest(
-    listId: string,
-    categoryId: string,
-    interestId: string
+    subscriberHash: string,
+    opts?: ListOptions
   ): Promise<any> {
-    return await this.makeRequest(
-      `/lists/${listId}/interest-categories/${categoryId}/interests/${interestId}`
+    return this.list(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/tags`,
+      opts
     );
   }
 
-  // Tags
-  async listTags(listId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/segments`,
-      "created_at",
-      "DESC"
+  async getMemberActivity(
+    listId: string,
+    subscriberHash: string
+  ): Promise<any> {
+    return this.request(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/activity`
     );
   }
 
-  async getTag(listId: string, tagId: number): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/segments/${tagId}`);
-  }
-
-  // Webhooks
-  async listWebhooks(listId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/webhooks`,
-      "created_at",
-      "DESC"
+  async getMemberActivityFeed(
+    listId: string,
+    subscriberHash: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/activity-feed`,
+      opts
     );
   }
 
-  async getWebhook(listId: string, webhookId: string): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/webhooks/${webhookId}`);
+  async getMemberEvents(
+    listId: string,
+    subscriberHash: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/events`,
+      opts
+    );
   }
 
-  // Growth History
-  async getGrowthHistory(listId: string): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/growth-history`);
-  }
-
-  // Activity Feed
-  async getActivityFeed(listId: string): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/activity`);
-  }
-
-  // Client Statistics
-  async getClientStats(listId: string): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/clients`);
-  }
-
-  // Location Statistics
-  async getLocationStats(listId: string): Promise<any> {
-    return await this.makeRequest(`/lists/${listId}/locations`);
-  }
-
-  // Note Management
-  async listMemberNotes(listId: string, subscriberHash: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/members/${subscriberHash}/notes`,
-      "created_at",
-      "DESC"
+  async listMemberNotes(
+    listId: string,
+    subscriberHash: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/notes`,
+      opts
     );
   }
 
@@ -471,121 +440,270 @@ export class MailchimpService {
     subscriberHash: string,
     noteId: string
   ): Promise<any> {
-    return await this.makeRequest(
-      `/lists/${listId}/members/${subscriberHash}/notes/${noteId}`
+    return this.request(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/notes/${seg(noteId)}`
     );
   }
 
-  // Goal Management
   async listGoals(listId: string, subscriberHash: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/lists/${listId}/members/${subscriberHash}/goals`,
-      "created_at",
-      "DESC"
+    return this.request(
+      `/lists/${seg(listId)}/members/${seg(subscriberHash)}/goals`
     );
   }
 
-  async getGoal(
-    listId: string,
-    subscriberHash: string,
-    goalId: string
-  ): Promise<any> {
-    return await this.makeRequest(
-      `/lists/${listId}/members/${subscriberHash}/goals/${goalId}`
-    );
+  // ------------------------------------------------------------- Campaigns
+
+  async listCampaigns(opts?: ListOptions): Promise<{
+    campaigns: MailchimpCampaign[];
+    total_items?: number;
+  }> {
+    return this.list("/campaigns", opts, "create_time", "DESC");
   }
 
-  // Campaign Content
+  async getCampaign(campaignId: string): Promise<MailchimpCampaign> {
+    return this.request(`/campaigns/${seg(campaignId)}`);
+  }
+
   async getCampaignContent(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/campaigns/${campaignId}/content`);
+    return this.request(`/campaigns/${seg(campaignId)}/content`);
   }
 
-  // Campaign Feedback
   async getCampaignFeedback(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/campaigns/${campaignId}/feedback`);
+    return this.request(`/campaigns/${seg(campaignId)}/feedback`);
   }
 
-  // Campaign Send Checklist
   async getCampaignSendChecklist(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/campaigns/${campaignId}/send-checklist`);
+    return this.request(`/campaigns/${seg(campaignId)}/send-checklist`);
   }
 
-  // Campaign Recipients
-  async getCampaignRecipients(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/campaigns/${campaignId}/recipients`);
+  // --------------------------------------------------------------- Reports
+
+  async listCampaignReports(opts?: ListOptions): Promise<{
+    reports: MailchimpCampaignReport[];
+    total_items?: number;
+  }> {
+    return this.list("/reports", opts, "send_time", "DESC");
   }
 
-  // Campaign Opens
-  async getCampaignOpens(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/opens`);
+  async getCampaignReport(
+    campaignId: string
+  ): Promise<MailchimpCampaignReport> {
+    return this.request(`/reports/${seg(campaignId)}`);
   }
 
-  // Campaign Clicks
-  async getCampaignClicks(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/click-details`);
+  async getCampaignAdvice(campaignId: string): Promise<any> {
+    return this.request(`/reports/${seg(campaignId)}/advice`);
   }
 
-  // Campaign Unsubscribes
-  async getCampaignUnsubscribes(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/unsubscribed`);
+  async getCampaignOpenDetails(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/open-details`, opts);
   }
 
-  // Campaign Bounces
-  async getCampaignBounces(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/bounces`);
+  async getCampaignClicks(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/click-details`, opts);
   }
 
-  // Campaign Abuse Reports
+  async getCampaignLinkClickers(
+    campaignId: string,
+    linkId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/reports/${seg(campaignId)}/click-details/${seg(linkId)}/members`,
+      opts
+    );
+  }
+
+  async getCampaignUnsubscribes(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/unsubscribed`, opts);
+  }
+
   async getCampaignAbuseReports(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/abuse-reports`);
+    return this.request(`/reports/${seg(campaignId)}/abuse-reports`);
   }
 
-  // Campaign Forwards
-  async getCampaignForwards(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/forwards`);
+  async getCampaignSentTo(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/sent-to`, opts);
   }
 
-  // Campaign Outbound Activity
-  async getCampaignOutboundActivity(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/outbound-activity`);
+  async getCampaignDomainPerformance(campaignId: string): Promise<any> {
+    return this.request(`/reports/${seg(campaignId)}/domain-performance`);
   }
 
-  // Campaign Email Activity
-  async getCampaignEmailActivity(campaignId: string): Promise<any> {
-    return await this.makeRequest(`/reports/${campaignId}/email-activity`);
+  async getCampaignLocations(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/locations`, opts);
   }
 
-  // Campaign Subscriber Activity
+  async getCampaignEepurl(campaignId: string): Promise<any> {
+    return this.request(`/reports/${seg(campaignId)}/eepurl`);
+  }
+
+  async getCampaignSubReports(campaignId: string): Promise<any> {
+    return this.request(`/reports/${seg(campaignId)}/sub-reports`);
+  }
+
+  async getCampaignEmailActivity(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(`/reports/${seg(campaignId)}/email-activity`, opts);
+  }
+
   async getCampaignSubscriberActivity(
     campaignId: string,
     subscriberHash: string
   ): Promise<any> {
-    return await this.makeRequest(
-      `/reports/${campaignId}/email-activity/${subscriberHash}`
+    return this.request(
+      `/reports/${seg(campaignId)}/email-activity/${seg(subscriberHash)}`
     );
   }
 
-  // E-commerce Customers
-  async listCustomers(storeId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/customers`,
-      "created_at",
-      "DESC"
+  async getCampaignProductActivity(
+    campaignId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/reports/${seg(campaignId)}/ecommerce-product-activity`,
+      opts
     );
   }
 
-  async getCustomer(storeId: string, customerId: string): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/customers/${customerId}`
+  // ------------------------------------------------------------- Templates
+
+  async listTemplates(opts?: ListOptions): Promise<{
+    templates: MailchimpTemplate[];
+    total_items?: number;
+  }> {
+    return this.list("/templates", opts, "date_created", "DESC");
+  }
+
+  async getTemplate(templateId: number): Promise<MailchimpTemplate> {
+    return this.request(`/templates/${seg(templateId)}`);
+  }
+
+  async getTemplateDefaultContent(templateId: number): Promise<any> {
+    return this.request(`/templates/${seg(templateId)}/default-content`);
+  }
+
+  // --------------------------------------------------- Folders / file store
+
+  async listFolders(opts?: ListOptions): Promise<{
+    folders: MailchimpFolder[];
+    total_items?: number;
+  }> {
+    return this.list("/campaign-folders", opts);
+  }
+
+  async getFolder(folderId: string): Promise<MailchimpFolder> {
+    return this.request(`/campaign-folders/${seg(folderId)}`);
+  }
+
+  async listFiles(opts?: ListOptions): Promise<{
+    files: MailchimpFile[];
+    total_items?: number;
+  }> {
+    return this.list("/file-manager/files", opts);
+  }
+
+  async getFile(fileId: string): Promise<MailchimpFile> {
+    return this.request(`/file-manager/files/${seg(fileId)}`);
+  }
+
+  async listFileFolders(opts?: ListOptions): Promise<any> {
+    return this.list("/file-manager/folders", opts);
+  }
+
+  async getFileFolder(folderId: string): Promise<any> {
+    return this.request(`/file-manager/folders/${seg(folderId)}`);
+  }
+
+  // --------------------------------------------------------- Landing pages
+
+  async listLandingPages(opts?: ListOptions): Promise<{
+    landing_pages: MailchimpLandingPage[];
+    total_items?: number;
+  }> {
+    return this.list("/landing-pages", opts);
+  }
+
+  async getLandingPage(pageId: string): Promise<MailchimpLandingPage> {
+    return this.request(`/landing-pages/${seg(pageId)}`);
+  }
+
+  async getLandingPageContent(pageId: string): Promise<any> {
+    return this.request(`/landing-pages/${seg(pageId)}/content`);
+  }
+
+  // --------------------------------------------------------- Conversations
+
+  async listConversations(opts?: ListOptions): Promise<{
+    conversations: MailchimpConversation[];
+    total_items?: number;
+  }> {
+    return this.list("/conversations", opts);
+  }
+
+  async getConversation(conversationId: string): Promise<MailchimpConversation> {
+    return this.request(`/conversations/${seg(conversationId)}`);
+  }
+
+  async listConversationMessages(conversationId: string): Promise<any> {
+    return this.request(`/conversations/${seg(conversationId)}/messages`);
+  }
+
+  // ------------------------------------------------------------ E-commerce
+
+  async listStores(opts?: ListOptions): Promise<{
+    stores: MailchimpStore[];
+    total_items?: number;
+  }> {
+    return this.list("/ecommerce/stores", opts);
+  }
+
+  async getStore(storeId: string): Promise<MailchimpStore> {
+    return this.request(`/ecommerce/stores/${seg(storeId)}`);
+  }
+
+  async listAllOrders(opts?: ListOptions): Promise<any> {
+    return this.list("/ecommerce/orders", opts);
+  }
+
+  async listProducts(
+    storeId: string,
+    opts?: ListOptions
+  ): Promise<{ products: MailchimpProduct[]; total_items?: number }> {
+    return this.list(`/ecommerce/stores/${seg(storeId)}/products`, opts);
+  }
+
+  async getProduct(storeId: string, productId: string): Promise<MailchimpProduct> {
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/products/${seg(productId)}`
     );
   }
 
-  // E-commerce Product Variants
-  async listProductVariants(storeId: string, productId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/products/${productId}/variants`,
-      "created_at",
-      "DESC"
+  async listProductVariants(
+    storeId: string,
+    productId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/ecommerce/stores/${seg(storeId)}/products/${seg(productId)}/variants`,
+      opts
     );
   }
 
@@ -594,61 +712,88 @@ export class MailchimpService {
     productId: string,
     variantId: string
   ): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/products/${productId}/variants/${variantId}`
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/products/${seg(
+        productId
+      )}/variants/${seg(variantId)}`
     );
   }
 
-  // E-commerce Order Lines
-  async getOrderLines(storeId: string, orderId: string): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/orders/${orderId}/lines`
+  async listOrders(
+    storeId: string,
+    opts?: ListOptions
+  ): Promise<{ orders: MailchimpOrder[]; total_items?: number }> {
+    return this.list(`/ecommerce/stores/${seg(storeId)}/orders`, opts);
+  }
+
+  async getOrder(storeId: string, orderId: string): Promise<MailchimpOrder> {
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/orders/${seg(orderId)}`
     );
   }
 
-  // E-commerce Carts
-  async listCarts(storeId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/carts`,
-      "created_at",
-      "DESC"
+  async getOrderLines(
+    storeId: string,
+    orderId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/ecommerce/stores/${seg(storeId)}/orders/${seg(orderId)}/lines`,
+      opts
     );
+  }
+
+  async listCustomers(storeId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/ecommerce/stores/${seg(storeId)}/customers`, opts);
+  }
+
+  async getCustomer(storeId: string, customerId: string): Promise<any> {
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/customers/${seg(customerId)}`
+    );
+  }
+
+  async listCarts(storeId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/ecommerce/stores/${seg(storeId)}/carts`, opts);
   }
 
   async getCart(storeId: string, cartId: string): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/carts/${cartId}`
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/carts/${seg(cartId)}`
     );
   }
 
-  // E-commerce Cart Lines
-  async getCartLines(storeId: string, cartId: string): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/carts/${cartId}/lines`
+  async getCartLines(
+    storeId: string,
+    cartId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/ecommerce/stores/${seg(storeId)}/carts/${seg(cartId)}/lines`,
+      opts
     );
   }
 
-  // E-commerce Promo Rules
-  async listPromoRules(storeId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/promo-rules`,
-      "created_at",
-      "DESC"
-    );
+  async listPromoRules(storeId: string, opts?: ListOptions): Promise<any> {
+    return this.list(`/ecommerce/stores/${seg(storeId)}/promo-rules`, opts);
   }
 
   async getPromoRule(storeId: string, promoRuleId: string): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/promo-rules/${promoRuleId}`
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/promo-rules/${seg(promoRuleId)}`
     );
   }
 
-  // E-commerce Promo Codes
-  async listPromoCodes(storeId: string, promoRuleId: string): Promise<any> {
-    return await this.makePaginatedRequest(
-      `/ecommerce/stores/${storeId}/promo-rules/${promoRuleId}/promo-codes`,
-      "created_at",
-      "DESC"
+  async listPromoCodes(
+    storeId: string,
+    promoRuleId: string,
+    opts?: ListOptions
+  ): Promise<any> {
+    return this.list(
+      `/ecommerce/stores/${seg(storeId)}/promo-rules/${seg(
+        promoRuleId
+      )}/promo-codes`,
+      opts
     );
   }
 
@@ -657,8 +802,10 @@ export class MailchimpService {
     promoRuleId: string,
     promoCodeId: string
   ): Promise<any> {
-    return await this.makeRequest(
-      `/ecommerce/stores/${storeId}/promo-rules/${promoRuleId}/promo-codes/${promoCodeId}`
+    return this.request(
+      `/ecommerce/stores/${seg(storeId)}/promo-rules/${seg(
+        promoRuleId
+      )}/promo-codes/${seg(promoCodeId)}`
     );
   }
 }
