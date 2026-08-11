@@ -1,5 +1,5 @@
-# Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
-# More GitHub Actions for Azure: https://github.com/Azure/actions
+# Builds, verifies, and deploys the Mailchimp MCP server to Azure App Service.
+# Docs: https://github.com/Azure/webapps-deploy
 
 name: Build and deploy Node.js app to Azure Web App - mailchimp
 
@@ -9,47 +9,107 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  AZURE_WEBAPP_NAME: mailchimp
+  NODE_VERSION: "24.x"
+
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: read #This is required for actions/checkout
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node.js version
-        uses: actions/setup-node@v3
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: '24.x'
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
 
-      - name: npm install, build, and test
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Boots the compiled server over stdio and asserts the tool surface is
+      # intact, so a broken build fails here instead of in production. A dummy
+      # key satisfies startup validation; listing tools makes no API calls.
+      - name: Verify server starts and exposes its tools
         run: |
-          npm install
-          npm run build --if-present
-          npm run test --if-present
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+          | MAILCHIMP_API_KEY=ci-smoke-us1 node build/index.js 2>/dev/null \
+          | node -e '
+              let b = "";
+              process.stdin.on("data", d => b += d).on("end", () => {
+                const line = b.trim().split("\n").find(l => l.includes("\"tools\":["));
+                if (!line) { console.error("no tools/list response"); process.exit(1); }
+                const tools = JSON.parse(line).result.tools;
+                const actions = tools.reduce((n, t) => n + t.inputSchema.properties.action.enum.length, 0);
+                console.log(`tools: ${tools.length}, actions: ${actions}`);
+                if (tools.length === 0) { console.error("no tools exposed"); process.exit(1); }
+              });'
 
-      - name: Upload artifact for deployment job
+      # Drops devDependencies (TypeScript, @types) from the deployed artifact.
+      # prune does not run lifecycle scripts, so the `prepare` hook stays quiet.
+      - name: Prune to production dependencies
+        run: npm prune --omit=dev
+
+      # A single zip uploads far faster than thousands of loose node_modules
+      # files, and is what App Service consumes for zipdeploy.
+      - name: Package release
+        run: zip -r -q release.zip build node_modules package.json package-lock.json
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: node-app
-          path: .
+          path: release.zip
+          retention-days: 7
 
   deploy:
     runs-on: ubuntu-latest
     needs: build
-    
+    environment:
+      name: Production
+      url: ${{ steps.deploy-to-webapp.outputs.webapp-url }}
+
     steps:
-      - name: Download artifact from build job
+      - name: Download artifact
         uses: actions/download-artifact@v4
         with:
           name: node-app
-      
-      - name: 'Deploy to Azure Web App'
+
+      - name: Deploy to Azure Web App
         id: deploy-to-webapp
         uses: azure/webapps-deploy@v3
         with:
-          app-name: 'mailchimp'
-          slot-name: 'Production'
-          package: .
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          slot-name: Production
+          package: release.zip
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_1445C3ACAD4C40858CC2044FD5733C05 }}
+
+      # App Service can report a successful deploy while the container fails to
+      # start. /health is the only proof the process is actually serving.
+      - name: Health check
+        run: |
+          url="${{ steps.deploy-to-webapp.outputs.webapp-url }}/health"
+          echo "Polling $url"
+          for attempt in $(seq 1 20); do
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 20 "$url" || echo "000")
+            if [ "$code" = "200" ]; then
+              echo "Healthy after ${attempt} attempt(s):"
+              cat /tmp/health.json
+              exit 0
+            fi
+            echo "attempt ${attempt}: HTTP ${code}"
+            sleep 15
+          done
+          echo "::error::App did not become healthy. Check that the MAILCHIMP_API_KEY app setting is configured — the server exits at startup without it."
+          cat /tmp/health.json 2>/dev/null || true
+          exit 1
